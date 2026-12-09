@@ -1491,8 +1491,27 @@ async def tradingview_direct_alert(
 
     if DISCORD_ALERT_WEBHOOK_URL:
         try:
+            # Match the look of the alerts Pipedream used to post: a rich
+            # embed (colored left border) under an "NDX ALERT" identity, not
+            # plain text — plain content would render as a bare message with
+            # no color bar/boilerplate. Midas's on_message handler already
+            # falls back to parsing embed title/description when message
+            # content is empty, so this is still fully trade-triggering.
+            price_line = f"NDX - {price}" if price else title
+            description = (
+                f"{price_line}\n\n"
+                "SET YOUR POSITION:\n"
+                "REMEMBER TO SET YOUR SPREAD 10$ ABOVE AFTER ROUNDING DOWN.\n\n"
+                "SET IT AND FORGET IT."
+            )
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(DISCORD_ALERT_WEBHOOK_URL, json={"content": content or title})
+                await client.post(DISCORD_ALERT_WEBHOOK_URL, json={
+                    "username": "NDX ALERT",
+                    "embeds": [{
+                        "description": description,
+                        "color": 0x2ECC87,
+                    }],
+                })
         except Exception as e:
             logger.error(f"Failed to relay tv-direct alert to Discord: {e}")
     else:
