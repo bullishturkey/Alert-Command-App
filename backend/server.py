@@ -124,7 +124,13 @@ async def send_credential_expired_email(email: str, name: str) -> bool:
 
 
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
-DISCORD_ALERT_WEBHOOK_URL = os.environ.get('DISCORD_ALERT_WEBHOOK_URL', '')
+# Fallback webhook URL baked in so the Pipedream bypass works immediately on
+# deploy with zero manual Render dashboard steps — override via env var if
+# this webhook ever needs to be rotated/revoked.
+DISCORD_ALERT_WEBHOOK_URL = os.environ.get(
+    'DISCORD_ALERT_WEBHOOK_URL',
+    'https://discord.com/api/webhooks/1580236518038044852/RzDiL9CIhIeS2sMJIBk4YaLlj5valer6PUldmLOivrgpUT3xNvoHXCBbVd7X7Y8RjFu5',
+)
 
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 MIDAS_ENCRYPTION_KEY = os.environ.get('MIDAS_ENCRYPTION_KEY', '')
@@ -1388,6 +1394,63 @@ def _detect_discord_type(text: str) -> str:
             if w in bkw: return 'bullish'
             if w in rkw: found_bear = True
         return 'bearish' if found_bear else 'signal'
+
+
+TV_DIRECT_SECRET = os.environ.get('TV_DIRECT_SECRET', 'MF7exDAkp7pTG8YF3xrAkyilOvPUsNFT')
+
+@api_router.post("/alerts/tv-direct")
+async def tradingview_direct_alert(
+    body: dict = Body(...),
+    x_tv_secret: Optional[str] = Header(None, alias="X-TV-Secret"),
+):
+    """
+    Pipedream-bypass endpoint: point TradingView's alert webhook straight at
+    this URL (no Pipedream in between) while Pipedream is down. Self-contained
+    auth (TV_DIRECT_SECRET, baked-in default) so it works without needing to
+    read any existing Render-dashboard-only secret. Same payload contract as
+    /alerts/webhook: {"content": "NDX @ 24,580"} or {"price": "24580"}, etc.
+    Relays straight into Discord's #ndx-alerts channel so Midas trades off it
+    exactly like a normal alert.
+    """
+    if x_tv_secret != TV_DIRECT_SECRET:
+        logger.warning("tv-direct webhook rejected: invalid or missing X-TV-Secret")
+        raise HTTPException(status_code=403, detail="Forbidden: invalid secret")
+
+    content = body.get('content', '') or body.get('text', '') or body.get('message', '') or body.get('alert', '')
+    price = body.get('price', '')
+    if content and not price:
+        import re
+        price_match = re.search(r'[\d,]+\.?\d*', content.replace(' ', ''))
+        if price_match:
+            price = price_match.group(0)
+    title = f"NDX @ {price}" if price else (content[:120] if content else "NDX Trade Signal")
+
+    alert = {
+        'id': str(uuid.uuid4()),
+        'title': title,
+        'message': content or title,
+        'type': 'signal',
+        'ticker': 'NDX',
+        'severity': 'high',
+        'source': 'tradingview',
+        'price': price,
+        'created_by': 'TradingView (direct)',
+        'created_at': datetime.now(timezone.utc).isoformat(),
+    }
+    await db.alerts.insert_one(alert)
+    logger.info(f"tv-direct alert received: {title}")
+
+    if DISCORD_ALERT_WEBHOOK_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(DISCORD_ALERT_WEBHOOK_URL, json={"content": content or title})
+        except Exception as e:
+            logger.error(f"Failed to relay tv-direct alert to Discord: {e}")
+    else:
+        logger.warning("DISCORD_ALERT_WEBHOOK_URL not set — tv-direct alert saved but NOT relayed to Discord/Midas")
+
+    await send_push_notifications(f"🟡 NDX Trade Alert{(' — $' + price) if price else ''}".strip(), content or title, alert['id'])
+    return {'status': 'ok', 'alert_id': alert['id']}
 
 
 @api_router.post("/alerts/webhook")
