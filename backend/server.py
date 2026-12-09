@@ -14,6 +14,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import jwt as pyjwt
 import bcrypt
 import httpx
@@ -1398,6 +1399,25 @@ def _detect_discord_type(text: str) -> str:
 
 TV_DIRECT_SECRET = os.environ.get('TV_DIRECT_SECRET', 'MF7exDAkp7pTG8YF3xrAkyilOvPUsNFT')
 
+
+def is_ndx_alert_window() -> bool:
+    """
+    Replicates the Pipedream gate that used to sit between TradingView's
+    RSI<25 alert and Discord: only forward during the trading window,
+    weekdays, 7:30am-12:50pm Pacific. ZoneInfo handles DST automatically —
+    do not hardcode a UTC offset here, it drifts wrong twice a year.
+    TradingView's RSI alert can fire any time the feed updates (pre-market,
+    after-hours, weekends); without this gate every single one of those
+    would now immediately trigger a real trade on every subscriber account.
+    """
+    now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+    if now_pt.weekday() >= 5:  # Saturday=5, Sunday=6
+        return False
+    start = now_pt.replace(hour=7, minute=30, second=0, microsecond=0)
+    end = now_pt.replace(hour=12, minute=50, second=0, microsecond=0)
+    return start <= now_pt <= end
+
+
 @api_router.post("/alerts/tv-direct")
 async def tradingview_direct_alert(
     body: dict = Body(...),
@@ -1410,7 +1430,8 @@ async def tradingview_direct_alert(
     read any existing Render-dashboard-only secret. Same payload contract as
     /alerts/webhook: {"content": "NDX @ 24,580"} or {"price": "24580"}, etc.
     Relays straight into Discord's #ndx-alerts channel so Midas trades off it
-    exactly like a normal alert.
+    exactly like a normal alert — but ONLY inside the trading window (see
+    is_ndx_alert_window), replicating the gate Pipedream used to apply.
     """
     if x_tv_secret != TV_DIRECT_SECRET:
         logger.warning("tv-direct webhook rejected: invalid or missing X-TV-Secret")
@@ -1425,6 +1446,7 @@ async def tradingview_direct_alert(
             price = price_match.group(0)
     title = f"NDX @ {price}" if price else (content[:120] if content else "NDX Trade Signal")
 
+    in_window = is_ndx_alert_window()
     alert = {
         'id': str(uuid.uuid4()),
         'title': title,
@@ -1436,8 +1458,14 @@ async def tradingview_direct_alert(
         'price': price,
         'created_by': 'TradingView (direct)',
         'created_at': datetime.now(timezone.utc).isoformat(),
+        'relayed_to_discord': in_window,
     }
     await db.alerts.insert_one(alert)
+
+    if not in_window:
+        logger.info(f"tv-direct alert received outside trading window — NOT relayed: {title}")
+        return {'status': 'ok', 'alert_id': alert['id'], 'relayed': False, 'reason': 'outside trading window'}
+
     logger.info(f"tv-direct alert received: {title}")
 
     if DISCORD_ALERT_WEBHOOK_URL:
@@ -1450,7 +1478,7 @@ async def tradingview_direct_alert(
         logger.warning("DISCORD_ALERT_WEBHOOK_URL not set — tv-direct alert saved but NOT relayed to Discord/Midas")
 
     await send_push_notifications(f"🟡 NDX Trade Alert{(' — $' + price) if price else ''}".strip(), content or title, alert['id'])
-    return {'status': 'ok', 'alert_id': alert['id']}
+    return {'status': 'ok', 'alert_id': alert['id'], 'relayed': True}
 
 
 @api_router.post("/alerts/webhook")
