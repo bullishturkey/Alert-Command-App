@@ -124,6 +124,7 @@ async def send_credential_expired_email(email: str, name: str) -> bool:
 
 
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
+DISCORD_ALERT_WEBHOOK_URL = os.environ.get('DISCORD_ALERT_WEBHOOK_URL', '')
 
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 MIDAS_ENCRYPTION_KEY = os.environ.get('MIDAS_ENCRYPTION_KEY', '')
@@ -1456,7 +1457,22 @@ async def webhook_alert(
     }
     await db.alerts.insert_one(alert)
     logger.info(f"Webhook alert received: {title}")
-    
+
+    # Post directly into the Discord #ndx-alerts channel so Midas's own
+    # on_message handler (which watches ALERT_CHANNEL_ID and trades off the
+    # NDX price it parses) fires exactly like it would from a Pipedream
+    # relay — this is the bypass path for when Pipedream itself is down.
+    # Uses a Discord channel webhook, independent of Pipedream, Midas's
+    # Railway process, or anything else that can go down separately.
+    if DISCORD_ALERT_WEBHOOK_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(DISCORD_ALERT_WEBHOOK_URL, json={"content": content or title})
+        except Exception as e:
+            logger.error(f"Failed to relay webhook alert to Discord: {e}")
+    else:
+        logger.warning("DISCORD_ALERT_WEBHOOK_URL not set — alert saved but NOT relayed to Discord/Midas")
+
     # Send push notifications — entry alerts are always 🟡 Signal (not Win/Loss — that's EOD)
     price_part = f" — ${price}" if price else ''
     push_title = f"🟡 NDX Trade Alert{price_part}".strip()
