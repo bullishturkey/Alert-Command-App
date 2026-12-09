@@ -1,7 +1,7 @@
 """Alerts Command - Trading Intelligence Platform Backend"""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, Body, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, Body, Query, Request
 from fastapi.responses import HTMLResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -1420,22 +1420,41 @@ def is_ndx_alert_window() -> bool:
 
 @api_router.post("/alerts/tv-direct")
 async def tradingview_direct_alert(
-    body: dict = Body(...),
+    request: Request,
+    secret: Optional[str] = Query(None),
     x_tv_secret: Optional[str] = Header(None, alias="X-TV-Secret"),
 ):
     """
     Pipedream-bypass endpoint: point TradingView's alert webhook straight at
     this URL (no Pipedream in between) while Pipedream is down. Self-contained
     auth (TV_DIRECT_SECRET, baked-in default) so it works without needing to
-    read any existing Render-dashboard-only secret. Same payload contract as
-    /alerts/webhook: {"content": "NDX @ 24,580"} or {"price": "24580"}, etc.
+    read any existing Render-dashboard-only secret. TradingView's standard
+    webhook alert config has NO custom-header field — only a URL — so the
+    secret must travel as a query param (?secret=...), not a header; the
+    header is kept too for any other caller that can send one.
+    TradingView also posts the alert "Message" field as raw text by default,
+    not JSON — accept both: try JSON body first, fall back to treating the
+    whole raw body as the alert content.
     Relays straight into Discord's #ndx-alerts channel so Midas trades off it
     exactly like a normal alert — but ONLY inside the trading window (see
     is_ndx_alert_window), replicating the gate Pipedream used to apply.
     """
-    if x_tv_secret != TV_DIRECT_SECRET:
-        logger.warning("tv-direct webhook rejected: invalid or missing X-TV-Secret")
+    provided_secret = secret or x_tv_secret
+    if provided_secret != TV_DIRECT_SECRET:
+        logger.warning("tv-direct webhook rejected: invalid or missing secret")
         raise HTTPException(status_code=403, detail="Forbidden: invalid secret")
+
+    raw = (await request.body()).decode("utf-8", errors="replace").strip()
+    body: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                body = parsed
+            else:
+                body = {"content": raw}
+        except json.JSONDecodeError:
+            body = {"content": raw}
 
     content = body.get('content', '') or body.get('text', '') or body.get('message', '') or body.get('alert', '')
     price = body.get('price', '')
