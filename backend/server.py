@@ -1418,6 +1418,32 @@ def is_ndx_alert_window() -> bool:
     return start <= now_pt <= end
 
 
+async def claim_daily_ndx_alert_slot() -> bool:
+    """
+    Replicates Pipedream's other gate: only the FIRST qualifying alert of
+    each trading day gets relayed — this TradingView alert can and does fire
+    repeatedly through the day (confirmed from the TradingView alert log:
+    multiple distinct NDX prices logged per day), it is not a one-shot alert.
+    Persisted in Mongo (not in-process memory) so a Render restart/redeploy
+    mid-day can't forget today's claim and let a second alert slip through.
+    Uses an atomic upsert with a unique PT-date key: the FIRST request for a
+    given day successfully inserts and returns True; every subsequent request
+    that day hits the duplicate key, insert fails, returns False. This is
+    race-safe even if two requests land in the same instant.
+    """
+    today_str = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+    try:
+        await db.tv_direct_daily_claims.insert_one({
+            "_id": today_str,
+            "claimed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return True
+    except Exception:
+        # DuplicateKeyError (or any insert failure on an existing _id) means
+        # today's single slot is already taken.
+        return False
+
+
 @api_router.post("/alerts/tv-direct/{secret}")
 async def tradingview_direct_alert(
     secret: str,
@@ -1438,8 +1464,9 @@ async def tradingview_direct_alert(
     not JSON — accept both: try JSON body first, fall back to treating the
     whole raw body as the alert content.
     Relays straight into Discord's #ndx-alerts channel so Midas trades off it
-    exactly like a normal alert — but ONLY inside the trading window (see
-    is_ndx_alert_window), replicating the gate Pipedream used to apply.
+    exactly like a normal alert — but ONLY inside the trading window AND only
+    the first qualifying alert per day (see is_ndx_alert_window and
+    claim_daily_ndx_alert_slot), replicating both gates Pipedream used to apply.
     """
     provided_secret = secret or x_tv_secret
     if provided_secret != TV_DIRECT_SECRET:
@@ -1479,14 +1506,22 @@ async def tradingview_direct_alert(
         'price': price,
         'created_by': 'TradingView (direct)',
         'created_at': datetime.now(timezone.utc).isoformat(),
-        'relayed_to_discord': in_window,
+        'relayed_to_discord': False,  # set to True below only if actually relayed
     }
-    await db.alerts.insert_one(alert)
 
     if not in_window:
+        await db.alerts.insert_one(alert)
         logger.info(f"tv-direct alert received outside trading window — NOT relayed: {title}")
         return {'status': 'ok', 'alert_id': alert['id'], 'relayed': False, 'reason': 'outside trading window'}
 
+    got_slot = await claim_daily_ndx_alert_slot()
+    if not got_slot:
+        await db.alerts.insert_one(alert)
+        logger.info(f"tv-direct alert received — daily slot already claimed, NOT relayed: {title}")
+        return {'status': 'ok', 'alert_id': alert['id'], 'relayed': False, 'reason': 'already fired once today'}
+
+    alert['relayed_to_discord'] = True
+    await db.alerts.insert_one(alert)
     logger.info(f"tv-direct alert received: {title}")
 
     if DISCORD_ALERT_WEBHOOK_URL:
