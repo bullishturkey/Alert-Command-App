@@ -4114,6 +4114,35 @@ async def midas_update_subscriber(discord_id: str, body: dict = Body(...), x_mid
     return {'status': 'updated', 'discord_id': discord_id, 'fields': list(update_doc.keys())}
 
 
+@api_router.post("/midas/subscribers/by-key/{key}")
+async def midas_update_subscriber_by_key(key: str, body: dict = Body(...), x_midas_key: Optional[str] = Header(None)):
+    """Same as /midas/subscribers/{discord_id} but matches by account_number OR
+    user_id instead. Several subscribers (connected via the web app without ever
+    linking Discord) have an empty discord_id — balance_sync_monitor in Midas
+    was silently skipping every one of them forever because its only update
+    path was keyed strictly on discord_id. This gives it an identifier that's
+    always populated for a connected account."""
+    _require_midas_key(x_midas_key)
+    key = key.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail='key is required')
+    allowed_fields = {
+        'limit_price', 'auto_trade', 'account_balance', 'account_number',
+        'balance_updated_at', 'profit_target_pct', 'eod_close_enabled',
+        'eod_close_threshold_pct', 'custom_contracts', 'midas_enabled',
+    }
+    update_doc = {k: v for k, v in body.items() if k in allowed_fields}
+    if not update_doc:
+        raise HTTPException(status_code=400, detail='No valid fields to update')
+    update_doc['updated_at'] = datetime.now(timezone.utc).isoformat()
+    result = await db.midas_subscribers.update_one(
+        {'$or': [{'account_number': key}, {'user_id': key}]}, {'$set': update_doc}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail=f'No subscriber found for account_number/user_id={key}')
+    return {'status': 'updated', 'key': key, 'fields': list(update_doc.keys())}
+
+
 @api_router.get("/midas/subscribers")
 async def midas_subscribers(x_midas_key: Optional[str] = Header(None)):
     """Bot endpoint: return all ACTIVE Midas subscribers + their (decrypted) Tastytrade creds.
