@@ -1473,6 +1473,15 @@ async def tradingview_direct_alert(
         logger.warning("tv-direct webhook rejected: invalid or missing secret")
         raise HTTPException(status_code=403, detail="Forbidden: invalid secret")
 
+    # Kill switch: this bypass was built while Pipedream was down. Pipedream
+    # is back and the user has repointed TradingView's webhook at it directly
+    # — default OFF so a stray/forgotten TradingView config still pointed at
+    # this URL can't double-fire alongside Pipedream again. Flip
+    # TV_DIRECT_ENABLED=true in Render env vars to turn this back on.
+    if os.environ.get('TV_DIRECT_ENABLED', 'false').lower() != 'true':
+        logger.warning("tv-direct webhook rejected: bypass is disabled (TV_DIRECT_ENABLED not set)")
+        raise HTTPException(status_code=403, detail="This bypass endpoint is currently disabled")
+
     raw = (await request.body()).decode("utf-8", errors="replace").strip()
     body: dict = {}
     if raw:
