@@ -1521,7 +1521,16 @@ async def tradingview_direct_alert(
         return {'status': 'ok', 'alert_id': alert['id'], 'relayed': False, 'reason': 'already fired once today'}
 
     alert['relayed_to_discord'] = True
-    await db.alerts.insert_one(alert)
+    # NOTE: deliberately NOT inserting into db.alerts here — the existing
+    # discord_bot.py listener (independent Discord gateway client already
+    # built into this backend) watches ALERT_CHANNEL_ID and inserts its own
+    # alert record the moment the embed below actually posts. Inserting here
+    # too produced two alert records per real event (one plain "NDX @ price"
+    # from this insert, one with the full embed text from discord_bot.py) —
+    # visible as "double alerts" in the app's Trade Alerts feed even though
+    # only one real trade happened. The two no-relay branches above still
+    # insert their own record since discord_bot.py never sees those (nothing
+    # gets posted to Discord in those cases, so there's no duplicate risk).
     logger.info(f"tv-direct alert received: {title}")
 
     if DISCORD_ALERT_WEBHOOK_URL:
