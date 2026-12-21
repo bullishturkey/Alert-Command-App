@@ -1402,20 +1402,22 @@ TV_DIRECT_SECRET = os.environ.get('TV_DIRECT_SECRET', 'MF7exDAkp7pTG8YF3xrAkyilO
 
 def is_ndx_alert_window() -> bool:
     """
-    Replicates the Pipedream gate that used to sit between TradingView's
-    RSI<25 alert and Discord: only forward during the trading window,
-    weekdays, 7:30am-12:50pm Pacific. ZoneInfo handles DST automatically —
-    do not hardcode a UTC offset here, it drifts wrong twice a year.
-    TradingView's RSI alert can fire any time the feed updates (pre-market,
-    after-hours, weekends); without this gate every single one of those
-    would now immediately trigger a real trade on every subscriber account.
+    DISABLED per Greg's request — the 7:30am-12:50pm PT time-window gate is
+    removed. Previously this replicated the Pipedream gate that used to sit
+    between TradingView's RSI<25 alert and Discord (only forward during
+    trading hours, weekdays). Kept as a function (not deleted) so the
+    original window logic is one easy revert away if needed again — restore
+    the body below to bring it back. The once-per-day gate
+    (claim_daily_ndx_alert_slot) is untouched and still applies.
     """
-    now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
-    if now_pt.weekday() >= 5:  # Saturday=5, Sunday=6
-        return False
-    start = now_pt.replace(hour=7, minute=30, second=0, microsecond=0)
-    end = now_pt.replace(hour=12, minute=50, second=0, microsecond=0)
-    return start <= now_pt <= end
+    return True
+    # --- original window logic, preserved for an easy revert ---
+    # now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+    # if now_pt.weekday() >= 5:  # Saturday=5, Sunday=6
+    #     return False
+    # start = now_pt.replace(hour=7, minute=30, second=0, microsecond=0)
+    # end = now_pt.replace(hour=12, minute=50, second=0, microsecond=0)
+    # return start <= now_pt <= end
 
 
 async def claim_daily_ndx_alert_slot() -> bool:
