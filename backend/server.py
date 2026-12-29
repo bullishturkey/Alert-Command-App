@@ -1400,50 +1400,50 @@ def _detect_discord_type(text: str) -> str:
 TV_DIRECT_SECRET = os.environ.get('TV_DIRECT_SECRET', 'MF7exDAkp7pTG8YF3xrAkyilOvPUsNFT')
 
 
-def is_ndx_alert_window() -> bool:
+async def is_ndx_alert_window() -> bool:
     """
-    DISABLED per Greg's request — the 7:30am-12:50pm PT time-window gate is
-    removed. Previously this replicated the Pipedream gate that used to sit
-    between TradingView's RSI<25 alert and Discord (only forward during
-    trading hours, weekdays). Kept as a function (not deleted) so the
-    original window logic is one easy revert away if needed again — restore
-    the body below to bring it back. The once-per-day gate
-    (claim_daily_ndx_alert_slot) is untouched and still applies.
+    Reads the live admin-configurable window settings (see
+    /admin/tv-direct-settings in NDX-ALERTS-DASHBOARD, stored in this same
+    shared Mongo DB under tv_direct_settings) instead of a hardcoded time
+    range. window_enabled defaults to False (no restriction) until an admin
+    turns it on and sets start/end times via the portal.
     """
-    return True
-    # --- original window logic, preserved for an easy revert ---
-    # now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
-    # if now_pt.weekday() >= 5:  # Saturday=5, Sunday=6
-    #     return False
-    # start = now_pt.replace(hour=7, minute=30, second=0, microsecond=0)
-    # end = now_pt.replace(hour=12, minute=50, second=0, microsecond=0)
-    # return start <= now_pt <= end
+    settings = await db.tv_direct_settings.find_one({"_id": "tv_direct_settings"})
+    if not settings or not settings.get("window_enabled"):
+        return True
+    now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+    if now_pt.weekday() >= 5:  # Saturday=5, Sunday=6
+        return False
+    start_str = settings.get("window_start", "07:30")
+    end_str = settings.get("window_end", "12:50")
+    sh, sm = (int(x) for x in start_str.split(":"))
+    eh, em = (int(x) for x in end_str.split(":"))
+    start = now_pt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end = now_pt.replace(hour=eh, minute=em, second=0, microsecond=0)
+    return start <= now_pt <= end
 
 
 async def claim_daily_ndx_alert_slot() -> bool:
     """
-    Replicates Pipedream's other gate: only the FIRST qualifying alert of
-    each trading day gets relayed — this TradingView alert can and does fire
-    repeatedly through the day (confirmed from the TradingView alert log:
-    multiple distinct NDX prices logged per day), it is not a one-shot alert.
-    Persisted in Mongo (not in-process memory) so a Render restart/redeploy
-    mid-day can't forget today's claim and let a second alert slip through.
-    Uses an atomic upsert with a unique PT-date key: the FIRST request for a
-    given day successfully inserts and returns True; every subsequent request
-    that day hits the duplicate key, insert fails, returns False. This is
-    race-safe even if two requests land in the same instant.
+    Only the first N qualifying alerts of each trading day get relayed, N
+    being the admin-configurable max_alerts_per_day (default 1) from
+    tv_direct_settings. Persisted in Mongo (not in-process memory) so a
+    Render restart/redeploy mid-day can't forget today's count. Uses an
+    atomic $inc + upsert and compares the result against the limit — this
+    is race-safe: Mongo serializes concurrent updates to the same document,
+    so two simultaneous requests can't both read the same pre-increment
+    count and both think they got the same Nth slot.
     """
+    settings = await db.tv_direct_settings.find_one({"_id": "tv_direct_settings"})
+    max_per_day = int(settings.get("max_alerts_per_day", 1)) if settings else 1
     today_str = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
-    try:
-        await db.tv_direct_daily_claims.insert_one({
-            "_id": today_str,
-            "claimed_at": datetime.now(timezone.utc).isoformat(),
-        })
-        return True
-    except Exception:
-        # DuplicateKeyError (or any insert failure on an existing _id) means
-        # today's single slot is already taken.
-        return False
+    result = await db.tv_direct_daily_claims.find_one_and_update(
+        {"_id": today_str},
+        {"$inc": {"count": 1}, "$setOnInsert": {"claimed_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True,
+        return_document=True,
+    )
+    return result.get("count", 1) <= max_per_day
 
 
 @api_router.post("/alerts/tv-direct/{secret}")
@@ -1505,7 +1505,7 @@ async def tradingview_direct_alert(
             price = price_match.group(0)
     title = f"NDX @ {price}" if price else (content[:120] if content else "NDX Trade Signal")
 
-    in_window = is_ndx_alert_window()
+    in_window = await is_ndx_alert_window()
     alert = {
         'id': str(uuid.uuid4()),
         'title': title,
