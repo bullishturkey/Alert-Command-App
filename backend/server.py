@@ -36,9 +36,17 @@ FMP_KEY = os.environ.get('FMP_API_KEY', '')
 JWT_SECRET = os.environ.get('JWT_SECRET', 'alerts-command-jwt-secret-2026-secure')
 
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+# Kill switch per Greg's request — defaults OFF (not gated behind an env var
+# default of true) so this takes effect the moment this deploys, without
+# needing anyone to touch Render's dashboard. Flip RESEND_ENABLED=true in
+# Render's env vars to turn email sending back on once issues are resolved.
+RESEND_ENABLED = os.environ.get("RESEND_ENABLED", "false").lower() == "true"
 
 async def send_password_reset_email(name: str, email: str, token: str):
     """Send password reset email via Resend."""
+    if not RESEND_ENABLED:
+        logger.warning(f"Resend is disabled (RESEND_ENABLED=false) — password reset email to {email} NOT sent.")
+        return False
     if not RESEND_API_KEY:
         logger.error("RESEND_API_KEY is not set — password reset email cannot be sent.")
         return False
@@ -78,6 +86,9 @@ async def send_password_reset_email(name: str, email: str, token: str):
 
 async def send_notification_email(email: str, subject: str, html_body: str) -> bool:
     """Send a general-purpose notification email via Resend."""
+    if not RESEND_ENABLED:
+        logger.warning(f"Resend is disabled (RESEND_ENABLED=false) — notification email to {email} NOT sent.")
+        return False
     if not RESEND_API_KEY:
         logger.warning("RESEND_API_KEY is not set — notification email cannot be sent.")
         return False
